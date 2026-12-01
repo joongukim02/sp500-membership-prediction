@@ -3,6 +3,11 @@ title: "Predicting S&P 500 Index Membership Changes Using Machine Learning"
 author: "Kim Joon Gu"
 date: "2026-12-01"
 output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    self_contained: true
   pdf_document:
     toc: true
     toc_depth: 2
