@@ -1,0 +1,2864 @@
+---
+title: "Predicting S&P 500 Index Membership Changes Using Machine Learning"
+author: "Kim Joon Gu"
+date: "2026-12-01"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    fig_caption: true
+fontsize: 11pt
+geometry: margin=1in
+header-includes:
+  - |
+    \let\oldtableofcontents\tableofcontents
+    \renewcommand{\tableofcontents}{\clearpage\oldtableofcontents\clearpage}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  results = "hide",
+  fig.align = "center",
+  fig.width = 7,
+  fig.height = 4
+)
+
+library(tidyverse)
+library(DBI)
+library(RPostgres)
+library(dbplyr)
+library(lubridate)
+library(broom)
+library(pROC)
+```
+
+# Abstract
+
+This study examines whether market and accounting variables can be used to predict S&P 500 membership changes. Using CRSP and Compustat data, 839 additions and 836 deletions were identified between 1990 and 2024.
+
+Separate logistic regression models were developed for addition and deletion predictions. Their out-of-sample prediction performance was evaluated using Precision and AUC and compared with a simple market capitalization benchmark.
+
+The results show that market capitalization is an important predictor of membership changes. However, including accounting variables did not consistently improve prediction performance. These findings suggest that a simple market capitalization-based prediction method can remain highly competitive.
+
+# Introduction
+
+## Research Background and Motivation
+
+The S&P 500 is one of the stock market indices that is most widely followed across the world. However, its constituents have been continuously changing over time as some companies are added and removed from the index.
+
+Predicting these changes is important for investors because index membership changes can affect the demand for stocks. However, it is difficult to predict which companies will be added or deleted in advance.
+
+For prediction, market capitalization, stock returns, profitability, growth, leverage, and volatility are important characteristics that provide relevant information about index membership changes.
+
+This study uses historical market data and accounting data to predict addition and deletion events of S&P 500. It also examines whether accounting information can further improve prediction performance beyond market information.
+
+## Research Questions
+
+This study aims to answer two main research questions:
+
+**Research Question 1**
+
+*Can firm characteristics be used to predict future additions to and deletions from the S&P 500?*
+
+**Research Question 2**
+
+*Do accounting variables improve prediction performance beyond market variables*
+
+To answer these questions, this study develops logistic regression models using market variables and accounting variables. The prediction performance of these models is compared with a simple benchmark based on market capitalization.
+
+# Hypothesis Development
+
+## Market Variable
+
+As the S&P 500 index mainly consists of large companies, market capitalization is expected to be an important predictor of changes in index membership.
+
+Among companies that are not currently included in the index, the larger companies are expected to have a higher chance of being added. On the other hand, among existing members of the index, smaller companies are expected to have a higher chance of being deleted.
+
+Based on this reason, the following hypotheses are developed:
+
+**Hypothesis 1**
+
+Non-constituents that have higher market capitalization are more likely to be added to the S&P 500.
+
+**Hypothesis 2**
+
+Current constituents with lower market capitalization are more likely to be deleted from the S&P 500.
+
+## Accounting Variable
+
+Although market variables provide information about size of the company and stock performance, accounting variables, such as return on assets, net profit margin, sales growth, profitability, and leverage, provide information about a company's financial performance and condition.
+
+These variables may also help distinguish companies that are more likely to have index membership change events from those that are not. Therefore, combining market variables and accounting variables may improve prediction performance.
+
+Based on this reason, the following hypothesis is developed:
+
+**Hypothesis 3**
+
+Accounting variables improve the prediction performance of S&P 500 membership changes beyond using market variables alone.
+
+
+# Data and Sample Construction
+
+## Data Sources
+
+This study uses data from CRSP and Compustat, accessed through Wharton Research Data Services (WRDS).
+
+Five datasets were collected to identify historical S&P 500 membership changes, construct market and accounting variables, and combine information from different data sources.
+
+```{r connection to WRDS, eval=FALSE}
+wrds <- 
+  dbConnect(
+    Postgres(),
+    host = 'wrds-pgdata.wharton.upenn.edu',
+    port = 9737,
+    sslmode = 'require',
+    dbname = 'wrds',
+    user = '',
+    password = ''
+  )
+```
+
+```{r sp500 membership, eval=FALSE}
+msp500 <- wrds %>% 
+  tbl(in_schema('crsp', 'msp500list')) %>% 
+  select(
+    permno,
+    start,
+    ending
+  ) %>%
+  collect
+
+saveRDS(
+  msp500, 
+  "data_raw/msp500.rds"
+  )
+```
+
+```{r historical security information, eval=FALSE}
+msenames <- wrds %>% 
+  tbl(in_schema("crsp", "msenames")) %>% 
+  select(
+    permno,
+    namedt,
+    nameendt,
+    shrcd,
+    exchcd,
+    ncusip,
+    ticker,
+    comnam,
+    hsiccd
+  ) %>% 
+  collect()
+
+saveRDS(
+  msenames, 
+  "data_raw/msenames.rds"
+  )
+```
+
+```{r crsp monthly stock data, eval=FALSE}
+msf <- wrds %>% 
+  tbl(in_schema("crsp", "msf")) %>% 
+  filter(
+    date >= as.Date("1989-01-01"),
+    date <= as.Date("2023-12-31")
+  ) %>% 
+  select(
+    permno,
+    permco,
+    date,
+    prc,
+    vol,
+    ret,
+    shrout
+  ) %>% 
+  collect()
+
+saveRDS(
+  msf,
+  "data_raw/msf.rds"
+)
+```
+
+```{r compustat fundamentals, eval=FALSE}
+comp <- wrds %>% 
+  tbl(in_schema("comp", "funda")) %>% 
+  filter(
+    datadate >= as.Date("1987-01-01"),
+    datadate <= as.Date("2023-12-31"),
+    indfmt == "INDL",
+    datafmt == "STD",
+    consol == "C",
+    popsrc == "D"
+  ) %>% 
+  select(
+    gvkey,
+    tic,
+    datadate,
+    fyear,
+    cusip,
+    curcd,
+    at,
+    sale,
+    ni,
+    dlc,
+    dltt
+  ) %>% 
+  collect()
+
+saveRDS(
+  comp,
+  "data_raw/comp.rds"
+  )
+```
+
+```{r crsp compustat link table, eval=FALSE}
+link.table <- wrds %>% 
+  tbl(in_schema("crsp", "ccmxpf_lnkhist")) %>% 
+  filter(
+    linktype %in% c("LC", "LU", "LS"),
+    linkprim %in% c("C", "P")
+  ) %>% 
+  rename(
+    permno = lpermno
+  ) %>% 
+  select(
+    gvkey,
+    permno,
+    linktype,
+    linkprim,
+    linkdt,
+    linkenddt
+  ) %>% 
+  collect()
+
+saveRDS(
+  link.table,
+  "data_raw/linktable.rds"
+  )
+```
+
+```{r disconnect from wrds, eval=FALSE}
+dbDisconnect(wrds)
+```
+
+```{r loading raw data}
+msp500 <- 
+  readRDS("data_raw/msp500.rds")
+
+msenames <-
+  readRDS("data_raw/msenames.rds")
+
+msf <-
+  readRDS("data_raw/msf.rds")
+
+comp <-
+  readRDS("data_raw/comp.rds")
+
+link.table <-
+  readRDS("data_raw/linktable.rds")
+```
+
+```{r sp500 membership validating}
+msp500 %>% 
+  summarize(
+    number_of_rows = n(),
+    number_of_securities = n_distinct(permno),
+    first_date = min(start),
+    last_date = max(ending)
+  )
+
+msp500 %>% 
+  summarize(
+    number_of_rows = n(),
+    .by = c(permno, start, ending)
+  ) %>% 
+  filter(number_of_rows > 1)
+
+msp500 %>% 
+  filter(start > ending)
+```
+
+```{r msenames validating}
+msenames %>% 
+  summarize(
+    number_of_rows = n(),
+    number_of_securities = n_distinct(permno)
+  )
+
+table(msenames$shrcd, useNA = "ifany")
+
+table(msenames$exchcd, useNA = "ifany")
+
+msenames %>% 
+  summarize(
+    number_of_rows = n(),
+    .by = c(permno, namedt, nameendt)
+  ) %>% 
+  filter(number_of_rows > 1)
+```
+
+```{r msf validating}
+msf %>% 
+  summarize(
+    number_of_rows = n(),
+    number_of_securities = n_distinct(permno),
+    first_date = min(date),
+    last_date = max(date)
+  )
+
+msf %>% 
+  summarize(
+    number_of_rows = n(),
+    .by = c(permno, date)
+  ) %>% 
+  filter(number_of_rows > 1)
+```
+
+```{r compustat fundamentals validating}
+glimpse(comp)
+
+comp %>% 
+  summarize(
+    number_of_rows = n(),
+    number_of_firms = n_distinct(gvkey),
+    first_date = min(datadate),
+    last_date = max(datadate)
+  )
+
+comp %>% 
+  summarize(
+    number_of_rows = n(),
+    .by = c(gvkey, datadate)
+  ) %>% 
+  filter(number_of_rows > 1)
+
+num_missing <- function(x) {
+  sum(is.na(x))
+}
+
+map_dbl(comp, num_missing)
+```
+
+```{r crsp compustat link table validating}
+link.table %>% 
+  summarize(
+    number_of_rows = n(),
+    number_of_securities = n_distinct(permno),
+    number_of_firms = n_distinct(gvkey)
+  )
+
+table(link.table$linktype, useNA = "ifany")
+
+table(link.table$linkprim, useNA = "ifany")
+
+map_dbl(link.table, num_missing)
+
+link.table %>% 
+  summarize(
+    number_of_rows = n(),
+    .by = c(gvkey, permno, linkdt, linkenddt)
+  ) %>% 
+  filter(number_of_rows > 1)
+
+link.table %>% 
+  filter(linkdt > linkenddt)
+```
+
+```{r data sources table, results='asis'}
+tibble(
+  Dataset = c(
+    "S&P 500 Membership",
+    "Historical Security Information",
+    "Monthly Stock Data",
+    "Annual Fundamentals",
+    "CRSP-Compustat Link"
+  ),
+  Database = c(
+    "CRSP",
+    "CRSP",
+    "CRSP",
+    "Compustat",
+    "CCM"
+  ),
+  Records = c(
+    nrow(msp500),
+    nrow(msenames),
+    nrow(msf),
+    nrow(comp),
+    nrow(link.table)
+  )
+) %>% 
+  knitr::kable(
+    caption = "Overview of Data Sources",
+    format.args = list(big.mark = ",")
+  )
+```
+
+The S&P 500 Membership dataset provides the start dates and end dates of index membership for each security. Historical Security Information provides company names, tickers, share codes, and exchange codes. Monthly Stock Data provides stock prices, returns, and shares outstanding, from 1989 to 2023. Annual Fundamentals provides the financial information, from 1987 to 2023, needed to construct accounting variables. The CRSP-Compustat Link table connects PERMNO, which is the security identifier in CRSP, and GVKEY, which is the company identifier in Compustat.
+
+Before constucting the dataset for prediction, each raw dataset was checked if it has duplicate records, missing values, and invalid date ranges. 
+
+Duplicate records were checked using the key variables of each dataset. PERMNO and date were used for monthly stock data, and GVKEY and datadate were used for annual fundamentals. No duplicate records were found under the selected keys. Also, no invalid date ranges were found in the membership records and the link table.
+
+The distribution of share codes and exchange codes were also examined to identify the types of securities in the CRSP database. This information was later used to define potential addition candidates. 
+
+Some of the accounting variables contained missing values. In addition, 11,305 records in the CRSP-Compustat Link Table did not have link end date. These links were treated as open ended rather than removed. Other missing financial information was examined later during the data cleaning process.
+
+# Identifying Membership Changes
+
+To predict S&P 500 membership changes, the addition and deletion dates for each security should be identified. The CRSP S&P 500 membership dataset provides the first dates and last dates of each membership period, so the first date was used to identify additions and the last date was used to identify deletions.
+
+Membership records ending on the final date of the CRSP membership file, which was December 31, 2024, were excluded from deletion events because these records may represent continuing constituents rather than confirmed deletion events.
+
+```{r identifying membership changes}
+additions <- msp500 %>% 
+  select(
+    permno,
+    start
+  ) %>% 
+  rename(
+    effective_date = start
+  ) %>% 
+  mutate(
+    action = "Addition"
+  )
+
+deletions <- msp500 %>% 
+  filter(ending < as.Date("2024-12-31")) %>% 
+  select(
+    permno,
+    ending
+  ) %>% 
+  rename(
+    effective_date = ending
+  ) %>% 
+  mutate(
+    action = "Deletion"
+  )
+
+events <-
+  bind_rows(
+    additions,
+    deletions
+  ) %>% 
+  arrange(effective_date)
+
+events_1990_to_2024 <- events %>% 
+  filter(
+    effective_date >= as.Date("1990-01-01"),
+    effective_date <= as.Date("2024-12-31")
+  )
+```
+
+```{r membership events table, results='asis'}
+events_1990_to_2024 %>% 
+  count(action) %>% 
+  knitr::kable(
+    col.names = c(
+      "Membership Change",
+      "Number of Events"
+    ),
+    caption = "S&P 500 Membership Changes: 1990-2024"
+  )
+```
+
+A total of 839 additions and 836 deletions were identified from 1990 to 2024. These 1,675 events are the foundation of the analysis.
+
+The membership dataset identifies securities using PERMNO rather than company names or tickers. In order to make the events easier to identify, company names and tickers were obtained from the historical security information dataset.
+
+As the company names and tickers may change over time, each event was matched with the security information that was valid on the event date.
+
+```{r labeling company names and tickers}
+events_labeled <- events_1990_to_2024 %>% 
+  inner_join(
+    msenames,
+    by = "permno"
+  ) %>% 
+  filter(
+    effective_date >= namedt,
+    effective_date <= nameendt
+  ) %>% 
+  select(
+    permno,
+    comnam,
+    ticker,
+    action,
+    effective_date
+  ) %>% 
+  arrange(effective_date)
+
+events_unlabeled <-
+  events_1990_to_2024 %>% 
+  anti_join(
+    events_labeled %>% 
+      select(
+        permno,
+        action,
+        effective_date
+      ) %>% 
+      distinct(),
+    by = c(
+      "permno",
+      "action",
+      "effective_date"
+    )
+  )
+
+nrow(events_unlabeled)
+
+events_unlabeled %>% 
+  anti_join(
+    msenames %>% 
+      distinct(permno),
+    by = "permno"
+  ) %>% 
+  nrow()
+
+name_matches <-
+  events_unlabeled %>%
+  inner_join(
+    msenames,
+    by = "permno"
+  ) %>%
+  mutate(
+    gap = case_when(
+      effective_date < namedt ~ 
+        as.numeric(namedt - effective_date),
+      effective_date > nameendt ~ 
+        as.numeric(effective_date - nameendt),
+      TRUE ~ 0
+    )
+  )
+
+date_gap <- name_matches %>% 
+  summarize(
+    minimum_gap = min(gap),
+    .by = c(permno, action, effective_date)
+  )
+
+summary(date_gap$minimum_gap)
+
+events_relabeled <- name_matches %>% 
+  group_by(
+    permno,
+    action,
+    effective_date
+  ) %>%
+  slice_min(
+    order_by = gap,
+    n = 1,
+    with_ties = FALSE
+  ) %>%
+  ungroup() %>%
+  select(
+    permno,
+    comnam,
+    ticker,
+    action,
+    effective_date
+  )
+
+events_labeled <-
+  bind_rows(
+    events_labeled,
+    events_relabeled
+  ) %>%
+  arrange(effective_date)
+
+nrow(events_labeled)
+nrow(events_1990_to_2024)
+
+events_labeled %>%
+  summarize(
+    number_of_rows = n(),
+    .by = c(
+      permno,
+      action,
+      effective_date
+    )
+  ) %>%
+  filter(number_of_rows > 1)
+
+events_labeled <- events_labeled %>% 
+  arrange(
+    effective_date,
+    permno,
+    action
+  ) %>% 
+  mutate(
+    event_id = row_number()
+  ) %>% 
+  select(
+    event_id,
+    permno,
+    comnam,
+    ticker,
+    action,
+    effective_date
+  )
+
+saveRDS(
+  events_labeled, "data_clean/sp500_events_labeled.rds"
+  )
+```
+
+Of the 1,675 events, 1,580 were matched to a company name and ticker when effective date fell between namedt and nameendt. 
+
+For the remaining 95 events, the effective date did not fall between namedt and nameendt for any record with the same PERMNO. However, all 95 unmatched events still had a matching PERMNO in msenames. Therefore, the problem was not a missing PERMNO but a date gap. The date gaps ranged from 1 to 18 days. 
+
+To address this issue, the company name and ticker from the closest msenames record with the same permno were assigned for descriptive purposes.
+
+The 1,580 initially labeled events with the 95 relabeled events were then combined. It was confirmed that all 1,675 events were retained after labeling and that each event appears only once in the final labeled dataset. Finally, a unique event ID was assigned to each S&P 500 addition or deletion event.
+
+# Prediction Framework
+
+This study uses a yearly prediction framework. At the end of each year, market and accounting information is used to predict S&P 500 membership changes during the following year. 
+
+The prediction year is from 1989 to 2023 while the outcome year is from 1990 to 2024. Each prediction date is set to December 31, and each outcome period covers the following year.
+
+Addition and deletion predictions are made separately as they involve different group of securities.
+
+```{r prediction framework}
+first_prediction_year <- 1989
+last_prediction_year <- 2023
+
+prediction_years <- first_prediction_year:last_prediction_year
+
+prediction_dates <- tibble(
+  prediction_year = prediction_years
+  ) %>% 
+  mutate(
+    outcome_year = prediction_year + 1,
+    prediction_date = as.Date(
+      paste0(prediction_year, "-12-31")
+    ),
+    outcome_end_date = as.Date(
+      paste0(outcome_year, "-12-31")
+    )
+  )
+```
+
+```{r prediction framework table, results='asis'}
+prediction_dates %>% 
+  filter(prediction_year %in% c(1989, 1990, 2000, 2010, 2020, 2023)) %>% 
+  knitr::kable(
+    col.names = c(
+      "Prediction Year",
+      "Outcome Year",
+      "Prediction Date",
+      "Outcome End Date"
+    ),
+    caption = "Examples of the Annual Prediction Framework"
+  )
+```
+
+For example, information available at the end of 2023 is used to predict membership changes in 2024. This framework is designed to reflect a realistic prediction setting where future membership changes are not known. Therefore, each predictor should be based on the information available as of the prediction date.
+
+## Constructing the Prediction Universe
+
+To predict membership changes at the end of each year, the securities available for prediction need to be identified first.
+
+Observations in December were selected from the CRSP Monthly Stock Data. This resulted in 270,535 security per year observations across 35 prediction years from 1989 to 2023.
+
+Each observation represents one security identified by PERMNO in one prediction year.
+
+```{r identifying year end security}
+year_end_security <- msf %>% 
+  filter(month(date) == 12) %>% 
+  mutate(
+    prediction_year = year(date)
+  ) %>% 
+  arrange(prediction_year, permno)
+
+year_end_security %>% 
+  summarize(
+    number_of_rows = n(),
+    number_of_securities = n_distinct(permno),
+    number_of_years = n_distinct(prediction_year),
+    first_date = min(date),
+    last_date = max(date)
+  )
+
+year_end_security %>% 
+  summarize(
+    number_of_securities = n_distinct(permno),
+    .by = prediction_year
+  )
+
+year_end_security %>% 
+  summarize(
+    number_of_rows = n(),
+    .by = c(permno, prediction_year)
+  ) %>% 
+  filter(number_of_rows > 1)
+
+year_end_security %>% 
+  select(prediction_year, date) %>% 
+  distinct() %>% 
+  arrange(prediction_year)
+```
+
+Historical security information was then matched to each year end security using PERMNO. Only records where the date fell between namedt and nameendt were selected.
+
+```{r matching historical security information}
+year_end_security_information <- year_end_security %>% 
+  inner_join(
+    msenames,
+    by = "permno"
+  ) %>% 
+  filter(
+    date >= namedt,
+    date <= nameendt
+  ) %>% 
+  arrange(prediction_year, permno)
+
+nrow(year_end_security)
+
+nrow(year_end_security_information)
+
+year_end_security_information %>% 
+  summarize(
+    number_of_rows = n(),
+    .by = c(permno, prediction_year)
+  ) %>% 
+  filter(number_of_rows > 1)
+
+year_end_security_unmatched <- year_end_security %>% 
+  anti_join(
+    year_end_security_information,
+    by = c("permno", "prediction_year")
+  )
+
+nrow(year_end_security_unmatched)
+
+year_end_security_unmatched %>% 
+  count(prediction_year)
+
+msenames %>% 
+  select(namedt, nameendt) %>% 
+  map_dbl(num_missing)
+```
+
+Of the 270,535 security per year observations, 267,289 observations were successfully matched with historical security information. The remaining 3,246 observations could not be matched to a valid name history record. It was also identifie that each PERMNO appears only once per prediction year in the matched dataset.
+
+Next, existing S&P 500 constituents were identified for each prediction year. A security was classified as an existing member if the prediction date fell between the start date and end date of its membership period. A for loop was used to repeat this process for all 35 years.
+
+```{r identifying existing sp500 constituents}
+year_end_sp500 <- data.frame()
+
+for(i in 1:nrow(prediction_dates)) {
+  
+  temp <- msp500 %>% 
+    filter(
+      start <= prediction_dates$prediction_date[i],
+      ending >= prediction_dates$prediction_date[i]
+    ) %>% 
+    mutate(
+      prediction_year = prediction_dates$prediction_year[i],
+      prediction_date = prediction_dates$prediction_date[i]
+    )
+  
+  year_end_sp500 <- bind_rows(
+    year_end_sp500,
+    temp
+  )
+}
+
+year_end_sp500 <- year_end_sp500 %>% 
+  arrange(prediction_year, permno)
+
+year_end_sp500 %>% 
+  summarize(
+    number_of_securities = n_distinct(permno),
+    .by = prediction_year
+  )
+
+year_end_sp500 %>% 
+  summarize(
+    number_of_rows = n(),
+    .by = c(permno, prediction_year)
+  ) %>% 
+  filter(number_of_rows > 1)
+
+year_end_sp500 %>% 
+  anti_join(
+    year_end_security,
+    by = c("permno", "prediction_year")
+  )
+
+year_end_sp500 %>% 
+  anti_join(
+    year_end_security_information,
+    by = c("permno", "prediction_year")
+  )
+
+year_end_sp500 %>% 
+  filter(ending == prediction_date)
+```
+
+A total of 17,536 existing constituent observations were identified. All of these had matching year end market data, but only one observation could not be matched with historical security information.
+
+There were no duplicate records based on PERMNO and prediction year. The existing constituents were retained as potential deletion candidates.
+
+As not all of the securities in CRSP are appropriate candidates for S&P 500 addition, share codes and exchange codes were examined to determine the scope of potential addition candidates.
+
+The share codes and exchange codes of exising S&P 500 constituents and historical addition events were examined before setting the criteria.
+
+```{r defining eligible securities}
+existing_constituents <- year_end_security_information %>% 
+  semi_join(
+    year_end_sp500,
+    by = c("permno", "prediction_year")
+  )
+
+existing_constituents %>% 
+  count(shrcd)
+
+existing_constituents %>% 
+  count(exchcd)
+
+existing_constituents %>% 
+  filter(
+    !shrcd %in% c(10, 11) |
+    !exchcd %in% c(1, 2, 3)
+  ) %>% 
+  summarize(
+    number_of_years = n(),
+    first_year = min(prediction_year),
+    last_year = max(prediction_year),
+    .by = c(permno, comnam, ticker, shrcd, exchcd)
+  )
+
+addition_security <- events_labeled %>% 
+  filter(action == "Addition") %>% 
+  mutate(
+    prediction_year = year(effective_date) - 1
+  ) %>% 
+  inner_join(
+    year_end_security_information %>% 
+      select(
+        permno,
+        prediction_year,
+        shrcd,
+        exchcd
+      ),
+    by = c("permno", "prediction_year")
+  )
+
+nrow(addition_security)
+
+addition_security %>% 
+  count(shrcd)
+
+addition_security %>% 
+  count(exchcd)
+
+shrcd_selected <- c(10, 11, 12, 18, 48)
+
+exchcd_selected <- c(1, 2, 3)
+
+addition_security %>% 
+  filter(
+    !shrcd %in% shrcd_selected |
+    !exchcd %in% exchcd_selected
+  )
+
+eligible_security <- year_end_security_information %>% 
+  filter(
+    shrcd %in% shrcd_selected,
+    exchcd %in% exchcd_selected
+  )
+
+nrow(year_end_security_information)
+
+nrow(eligible_security)
+
+eligible_security %>% 
+  summarize(
+    number_of_securities = n_distinct(permno),
+    .by = prediction_year
+  )
+
+eligible_security %>% 
+  count(shrcd)
+
+eligible_security %>% 
+  count(exchcd)
+
+year_end_sp500 %>% 
+  anti_join(
+    eligible_security,
+    by = c("permno", "prediction_year")
+  )
+
+```
+
+```{r screening criteria table, results='asis'}
+tibble(
+  Criteria = c(
+    "Share Codes",
+    "Exchange Codes"
+  ),
+  Selected = c(
+    "10, 11, 12, 18, 48",
+    "1, 2, 3"
+  ),
+  Application = c(
+    "Addition",
+    "Addition"
+  )
+) %>% 
+    knitr::kable(
+      caption = "Security Screening Criteria"
+    )
+```
+
+Share codes 10 and 11 represent ordinary common shares, and exchange codes 1, 2, and 3 represent NYSE, AMEX, and NASDAQ. These codes are used as initial screening criteria. 
+
+However, additional share codes 12, 18, 31, 48, and 72, and exchange code 5 were identified among existing S&P 500 constituents.
+
+Therefore, the initial share code criteria were extended to include 12, 18, and 48 to capture foreign incorporated common shares and REIT securities.
+
+Share codes 31 and 72 and exchange code 5 were not included in the screening criteria because none of the 697 matched addition events had these codes at the prior year end.
+
+These criteria were based on historical observations across the study period. They are not intended to replicate formal S&P 500 eligibility requirements.
+
+All existing S&P 500 constituents are retained for deletion prediction regardless of their share and exchange codes.
+
+Based on the selected screening criteria, 198,251 eligible security per year observations were identified. 
+
+The prediction universe was then divided into two groups. The potential addition candidates were selected from eligible securities that were not already included in the S&P 500 index. The potential deletion candidates consisted of all of the existing S&P 500 members.
+
+The two groups were then combined into a single prediction dataset.
+
+```{r constructing the final prediction universe}
+addition_candidates <- eligible_security %>% 
+  anti_join(
+    year_end_sp500,
+    by = c("permno", "prediction_year")
+  ) %>% 
+  mutate(
+    current_sp500_member = 0
+  )
+
+deletion_candidates <- year_end_sp500 %>% 
+  select(
+    permno,
+    prediction_year
+  ) %>% 
+  left_join(
+    year_end_security,
+    by = c("permno", "prediction_year")
+  ) %>% 
+  left_join(
+    year_end_security_information %>% 
+      select(
+        permno,
+        prediction_year,
+        namedt,
+        nameendt,
+        shrcd,
+        exchcd,
+        ncusip,
+        ticker,
+        comnam,
+        hsiccd
+      ),
+    by = c("permno", "prediction_year")
+  ) %>% 
+  mutate(
+    current_sp500_member = 1
+  )
+
+prediction_universe <- bind_rows(
+  addition_candidates,
+  deletion_candidates
+) %>% 
+  left_join(
+    prediction_dates,
+    by = "prediction_year"
+  ) %>% 
+  arrange(prediction_year, permno)
+```
+
+```{r validating the prediction universe}
+nrow(addition_candidates)
+
+nrow(deletion_candidates)
+
+nrow(prediction_universe)
+
+prediction_universe %>% 
+  count(current_sp500_member)
+
+prediction_universe %>% 
+  summarize(
+    number_of_securities = n_distinct(permno),
+    .by = c(prediction_year, current_sp500_member)
+  )
+
+prediction_universe %>% 
+  summarize(
+    number_of_rows = n(),
+    .by = c(permno, prediction_year)
+  ) %>% 
+  filter(number_of_rows > 1)
+
+year_end_sp500 %>% 
+  anti_join(
+    deletion_candidates,
+    by = c("permno", "prediction_year")
+  )
+
+map_dbl(prediction_universe, num_missing)
+```
+
+The final prediction unverse contained 198,292 security per year observations, including 180,756 potential addition candidates and 17,536 potential deletion candidates.
+
+It was checked that each security appears only once per prediction year. Also, it was checked that all existing S&P 500 constituents were retained in the prediction universe.
+
+```{r annual prediction universe, fig.cap="Annual Prediction Universe: 1989-2023"}
+prediction_universe %>% 
+  mutate(
+    group = case_when(
+      current_sp500_member == 0 ~ "Addition",
+      current_sp500_member == 1 ~ "Deletion"
+    )
+  ) %>% 
+  summarize(
+    number_of_securities = n_distinct(permno),
+    .by = c(prediction_year, group)
+  ) %>% 
+  ggplot(
+    aes(
+      x = prediction_year,
+      y = number_of_securities,
+      color = group
+    )
+  ) +
+  geom_line() +
+  scale_color_manual(
+    values = c(
+      "Addition" = "green",
+      "Deletion" = "orange"
+    )
+  ) +
+  labs(
+    x = "Prediction Year",
+    y = "Number of Candidates",
+    color = "Candidate Group",
+    caption = "Source: CRSP via WRDS"
+  ) +
+  theme_minimal()
+```
+
+The number of potential addition candidates changed significantly over time, but the number of potential deletion candidates remained close to 500.
+
+This indicates that there is a difference between the two prediction tasks. Addition prediction need selection of candidates from thousands of securities, but deletion prediction requires selection of candidates from a much smaller group of around 500 existing members.
+
+## Constructing Outcome Labels
+
+After constructing the prediction universe, whether each security was actually added to or deleted from the S&P 500 index during the following year needs to be identified.
+
+For additions, the start date of the membership period was used as the outcome date. For deletions, one day was added to the end date of the membership period because the security was still treated as a constituent on the last membership date.
+
+```{r defining outcome dates}
+outcome_events <- events %>% 
+  mutate(
+    outcome_date = case_when(
+      action == "Addition" ~ effective_date,
+      action == "Deletion" ~ effective_date + 1
+    )
+  ) %>% 
+  filter(
+    outcome_date >= as.Date("1990-01-01"),
+    outcome_date <= as.Date("2024-12-31")
+  ) %>% 
+  mutate(
+    prediction_year = year(outcome_date) - 1
+  ) %>% 
+  arrange(outcome_date, permno)
+
+outcome_events %>% 
+  count(action)
+
+outcome_events %>% 
+  filter(
+    action == "Deletion",
+    year(effective_date) != year(outcome_date)
+  )
+```
+
+The adjustment shifted 16 deletion events from December 31 to January 1 of the following year. This was to ensure that these deletion events were under the correct outcome year for yearly prediction framework.
+
+The addition and deletion events were then matched to the prediction universe using PERMNO and prediction year. For the potential addition candidates, the addition variable was set to 1 if the security was added during the following year, and 0 if not. Similarly, for potential deletion candidates, the deletion variable was set to 1 if the security was deleted during the following year, and 0 if not. The outcome variable that did not apply to each group was set as NA.
+
+```{r identifying addition and deletion outcomes}
+outcome_events_addition <- outcome_events %>% 
+  filter(action == "Addition") %>% 
+  select(
+    permno,
+    prediction_year
+  ) %>% 
+  distinct() %>% 
+  mutate(
+    addition = 1
+  )
+
+outcome_events_deletion <- outcome_events %>% 
+  filter(action == "Deletion") %>% 
+  select(
+    permno,
+    prediction_year
+  ) %>% 
+  distinct() %>% 
+  mutate(
+    deletion = 1
+  ) 
+
+nrow(outcome_events_addition)
+
+nrow(outcome_events_deletion)
+```
+
+```{r assigning outcome labels}
+prediction_labeled <- prediction_universe %>% 
+  left_join(
+    outcome_events_addition,
+    by = c("permno", "prediction_year")
+  ) %>% 
+  left_join(
+    outcome_events_deletion,
+    by = c("permno", "prediction_year")
+  ) %>%
+  mutate(
+    addition = case_when(
+      current_sp500_member == 1 ~ NA,
+      is.na(addition) ~ 0,
+      TRUE ~ addition
+    ),
+    deletion = case_when(
+      current_sp500_member == 0 ~ NA,
+      is.na(deletion) ~ 0,
+      TRUE ~ deletion
+    )
+  ) %>% 
+  arrange(prediction_year, permno)
+```
+
+```{r validating outcome labels}
+nrow(prediction_universe)
+
+nrow(prediction_labeled)
+
+prediction_labeled %>% 
+  count(
+    current_sp500_member,
+    addition,
+    deletion
+  )
+
+prediction_labeled %>% 
+  filter(current_sp500_member == 0) %>% 
+  count(addition)
+
+prediction_labeled %>% 
+  filter(current_sp500_member == 1) %>% 
+  count(deletion)
+
+prediction_labeled %>% 
+  summarize(
+    number_of_rows = n(),
+    .by = c(permno, prediction_year)
+  ) %>% 
+  filter(number_of_rows > 1)
+```
+
+```{r examining unmatched security information}
+unmatched_information <- outcome_events %>% 
+  filter(action == "Addition") %>% 
+  anti_join(
+    year_end_security_information,
+    by = c("permno", "prediction_year")
+  )
+
+nrow(unmatched_information)
+
+unmatched_information %>% 
+  anti_join(
+    year_end_security,
+    by = c("permno", "prediction_year")
+  ) %>% 
+  nrow()
+
+unmatched_information %>% 
+  semi_join(
+    year_end_security,
+    by = c("permno", "prediction_year")
+  ) %>% 
+  nrow()
+```
+
+```{r examining unmatched addition and deletion events}
+unmatched_addition <- outcome_events %>% 
+  filter(action == "Addition") %>% 
+  anti_join(
+    addition_candidates,
+    by = c("permno", "prediction_year")
+  )
+
+unmatched_deletion <- outcome_events %>% 
+  filter(action == "Deletion") %>% 
+  anti_join(
+    deletion_candidates,
+    by = c("permno", "prediction_year")
+  )
+
+nrow(unmatched_addition)
+
+nrow(unmatched_deletion)
+
+unmatched_addition %>% 
+  semi_join(
+    year_end_sp500,
+    by = c("permno", "prediction_year")
+  ) %>% 
+  nrow()
+
+unmatched_deletion %>% 
+  semi_join(
+    year_end_security,
+    by = c("permno", "prediction_year")
+  ) %>% 
+  nrow()
+
+unmatched_deletion %>% 
+  anti_join(
+    year_end_security,
+    by = c("permno", "prediction_year")
+  ) %>% 
+  nrow()
+```
+
+```{r prediction universe table, results='asis'}
+tibble(
+  Outcome = c("Addition", "Deletion"),
+  Candidates = c(
+    nrow(addition_candidates),
+    nrow(deletion_candidates)
+  ),
+  Events = c(
+    sum(prediction_labeled$addition, na.rm = TRUE),
+    sum(prediction_labeled$deletion, na.rm = TRUE)
+  )
+) %>% 
+  mutate(
+    'No Events' = Candidates - Events,
+    'Event Rate (%)' = Events / Candidates * 100 
+  ) %>% 
+  knitr::kable(
+    digits = 2,
+    caption = "Prediction Universe and Outcome Labels",
+    format.args = list(big.mark = ",")
+  )
+```
+
+A total of 697 out of of 839 addition events and 808 of 836 deletion events were matched to the prediction universe. Of the 142 unmatched additions, 134 lacked prior year end market data and 8 lacked matched historical security information. The 28 unmatched deletions were not S&P 500 constituents at the prior year end. These events could not be included under the yearly prediction framework.
+
+The event rates were approximately 0.39% for additions and 4.61% for deletions. This indicates a high level of class imbalance, particularly in addition prediction because most candidates did not experience a change of membership.
+
+```{r annual membership changes}
+annual_membership_changes <- outcome_events %>% 
+  mutate(
+    outcome_year = year(outcome_date)
+  ) %>% 
+  count(
+    outcome_year,
+    action
+  )
+
+annual_membership_changes
+```
+
+```{r plot annual membership changes, fig.cap="Annual S\\&P 500 Membership Changes: 1990-2024"}
+annual_membership_changes %>% 
+  ggplot(
+    aes(
+      x = outcome_year,
+      y = n,
+      color = action,
+      linetype = action
+    )
+  ) +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(
+    limits = c(0, 60),
+    breaks = seq(0, 60, by = 10)
+  ) +
+  scale_color_manual(
+    values = c(
+      "Addition" = "green",
+      "Deletion" = "orange"
+    )
+  )
+  labs(
+    x = "Year",
+    y = "Number of Events",
+    color = "Membership Change",
+    linetype = "Membership Change",
+    caption = "Source: CRSP via WRDS"
+  ) +
+  theme_minimal()
+```
+
+The annual number of additions and deletions remained similar throughout the study period. However, the number of membership changes varied significantly across years.
+
+The highest number of membership changes was observed in 2000, with 55 additions and 56 deletions. On average, approximately 24 additions and 24 deletions occurred each year.
+
+# Variable Construction
+
+## Market Variables
+
+Three market variables were constructed to measure security size, stock performance, and risk. The market capitalization was calculated by multiplying the absolute stock price by the number of shares outstanding. Mean monthly return and monthly volatility were calculated using the mean and standard deviation of monthly stock returns during each prediction year. A full 12 month of return history was required to make these measures to compare across securities.
+
+```{r constructing market capitalization}
+market_capitalization <- prediction_labeled %>% 
+  select(
+    permno,
+    prediction_year,
+    prc,
+    shrout
+  ) %>% 
+  mutate(
+    mktcap = abs(prc) * shrout
+  )
+
+summary(market_capitalization$mktcap)
+
+map_dbl(market_capitalization, num_missing)
+```
+
+```{r constructing return and volatility}
+return_statistics <- msf %>% 
+  mutate(
+    prediction_year = year(date)
+  ) %>% 
+  filter(
+    !is.na(ret)
+  ) %>% 
+  summarize(
+    number_of_months = n(),
+    mean_monthly_return = mean(ret),
+    monthly_volatility = sd(ret),
+    .by = c(permno, prediction_year)
+  )
+
+return_statistics %>% 
+  count(number_of_months)
+
+summary(return_statistics$mean_monthly_return)
+
+summary(return_statistics$monthly_volatility)
+```
+
+```{r checking for sufficient return history}
+return_statistics_full_12_months <- return_statistics %>% 
+  filter(number_of_months == 12)
+
+nrow(return_statistics)
+
+nrow(return_statistics_full_12_months)
+```
+
+```{r merging market variables}
+market_variables <- prediction_labeled %>% 
+  left_join(
+    market_capitalization %>% 
+      select(
+        permno,
+        prediction_year,
+        mktcap
+      ),
+    by = c("permno", "prediction_year")
+  ) %>% 
+  left_join(
+    return_statistics_full_12_months,
+    by = c("permno", "prediction_year")
+  )
+```
+
+```{r validating market variables}
+nrow(prediction_labeled)
+
+nrow(market_variables)
+
+market_variables %>% 
+  summarize(
+    number_of_rows = n(),
+    .by = c(permno, prediction_year)
+  ) %>% 
+  filter(number_of_rows > 1)
+
+market_variables %>% 
+  select(
+    mktcap,
+    number_of_months,
+    mean_monthly_return,
+    monthly_volatility
+  ) %>% 
+  map_dbl(num_missing)
+
+market_variables %>% 
+  select(
+    mktcap,
+    mean_monthly_return,
+    monthly_volatility
+  ) %>% 
+  summary()
+
+market_variables %>% 
+  filter(current_sp500_member == 0) %>% 
+  count(
+    addition,
+    is.na(mean_monthly_return)
+  )
+
+market_variables %>% 
+  filter(current_sp500_member == 1) %>% 
+  count(
+    deletion,
+    is.na(mean_monthly_return)
+  )
+```
+
+After merging the market variables, all 198,292 security per year observations were retained, with no duplicates. However, 94 observations had missing market capitalization and 16,385 observations did not have a full 12 months of return history.
+
+```{r matching permno and gvkey}
+permno_and_gvkey_match <- market_variables %>% 
+  select(
+    permno,
+    prediction_year,
+    prediction_date
+  ) %>% 
+  inner_join(
+    link.table,
+    by = "permno"
+  ) %>% 
+  filter(
+    prediction_date >= linkdt,
+    is.na(linkenddt) |
+      prediction_date <= linkenddt
+  ) %>% 
+  select(
+    permno,
+    prediction_year,
+    gvkey
+  ) %>% 
+  distinct()
+
+nrow(permno_and_gvkey_match)
+```
+
+```{r examining multiple gvkey matches}
+multiple_gvkey_match <- permno_and_gvkey_match %>% 
+  summarize(
+    number_of_firms = n_distinct(gvkey),
+    .by = c(permno, prediction_year)
+  ) %>% 
+  filter(number_of_firms > 1)
+
+nrow(multiple_gvkey_match)
+
+multiple_gvkey_match
+```
+
+```{r constructing final market variables}
+final_market_variables <- market_variables %>% 
+  left_join(
+    permno_and_gvkey_match %>% 
+      anti_join(
+        multiple_gvkey_match,
+        by = c("permno", "prediction_year")
+      ),
+    by = c("permno", "prediction_year")
+  ) %>% 
+  arrange(prediction_year, permno)
+```
+
+```{r validating final market variables}
+nrow(market_variables)
+
+nrow(final_market_variables)
+
+final_market_variables %>% 
+  summarize(
+    number_of_rows = n(),
+    .by = c(permno, prediction_year)
+  ) %>% 
+  filter(number_of_rows > 1)
+
+num_missing(final_market_variables$gvkey)
+
+final_market_variables %>% 
+  count(
+    current_sp500_member,
+    is.na(gvkey)
+  )
+```
+
+In order to combine market and accounting information, PERMNO was matched with GVKEY using the CRSP-Compustat Link Table. Only links that were valid on the prediction date were selected.
+
+There was no case where a PERMNO was matched with multiple GVKEYs in the same prediction year. However, 3,513 observations could not be matched with a GVKEY, and these were examined furtuer during the data cleaning process.
+
+## Accounting Variables
+
+Five accounting variables were constructed to measure profitability, growth, and financial condition. These include return on assets, net profit margin, profitability, sales growth, and leverage.
+
+To calculate sales growth, sales from the previous fiscal year were obtained using the lag function. Sales growth was calculated only when the two fiscal years were consecutive, when the reporting currency remained the same, and when previous year sales were positive. Return on assets and leverage were calculated only if total assets were positive. Net profit margin was calculated only if sales were positive.
+
+```{r preparing accounting information}
+accounting_variables <- comp %>% 
+  arrange(gvkey, datadate) %>% 
+  group_by(gvkey) %>% 
+  mutate(
+    previous_sale = lag(sale),
+    previous_fyear = lag(fyear),
+    previous_curcd = lag(curcd)
+  ) %>% 
+  ungroup()
+```
+
+```{r calculating accounting variables}
+accounting_variables <- accounting_variables %>% 
+  mutate(
+    return_on_assets = case_when(
+      at > 0 ~ ni / at,
+      TRUE ~ NA
+    ),
+    net_profit_margin = case_when(
+      sale > 0 ~ ni / sale,
+      TRUE ~ NA
+    ),
+    profitable = case_when(
+      ni > 0 ~ 1,
+      ni <= 0 ~ 0,
+      TRUE ~ NA
+    ),
+    sales_growth = case_when(
+      fyear == previous_fyear + 1 &
+        curcd == previous_curcd &
+        previous_sale > 0 ~ (sale - previous_sale) / previous_sale,
+      TRUE ~ NA
+    ),
+    leverage = case_when(
+      at > 0 ~ (dlc + dltt) /at,
+      TRUE ~ NA
+    )
+  )
+
+accounting_variables %>% 
+  select(
+    return_on_assets,
+    net_profit_margin,
+    profitable,
+    sales_growth,
+    leverage
+  ) %>% 
+  summary()
+
+accounting_variables %>% 
+  select(
+    return_on_assets,
+    net_profit_margin,
+    profitable,
+    sales_growth,
+    leverage
+  ) %>% 
+  map_dbl(num_missing)
+```
+
+Accounting information is not available immediately at the end of a fiscal year, so a four month reporting lag was used to reduce look ahead bias.
+
+For each prediction year, the latest accounting information with an estimated availability date on or before the prediction date was selected for each GVKEY. A for loop was used to repeat this process over 35 prediction years.
+
+```{r defining accounting information availability}
+accounting_variables <- accounting_variables %>% 
+  mutate(
+    available_date = datadate %m+% months(4)
+  )
+
+accounting_variables %>% 
+  select(
+    gvkey,
+    fyear,
+    datadate,
+    available_date
+  ) %>% 
+  head(20)
+```
+
+```{r validating accounting variables}
+nrow(comp)
+
+nrow(accounting_variables)
+
+accounting_variables %>% 
+  summarize(
+    number_of_rows = n(),
+    .by = c(gvkey, datadate)
+  ) %>%
+  filter(number_of_rows > 1)
+
+accounting_variables %>% 
+  filter(available_date < datadate)
+
+accounting_variables %>% 
+  count(profitable)
+```
+
+```{r selecting the lastest accounting information}
+final_accounting_variables <- data.frame()
+
+for(i in 1:nrow(prediction_dates)) {
+  
+  temp <- accounting_variables %>% 
+    filter(
+      available_date <= prediction_dates$prediction_date[i]
+    ) %>% 
+    group_by(gvkey) %>% 
+    slice_max(
+      order_by = datadate,
+      n = 1,
+      with_ties = FALSE
+    ) %>% 
+    ungroup() %>% 
+    mutate(
+      prediction_year = prediction_dates$prediction_year[i],
+      prediction_date = prediction_dates$prediction_date[i]
+    )
+  
+  final_accounting_variables <- bind_rows(
+    final_accounting_variables,
+    temp
+  )
+}
+
+final_accounting_variables <- final_accounting_variables %>% 
+  arrange(prediction_year, gvkey)
+```
+
+```{r examining the age of accounting information}
+final_accounting_variables <- final_accounting_variables %>% 
+  mutate(
+    accounting_age = as.numeric(prediction_date - datadate)
+  )
+
+final_accounting_variables %>% 
+  semi_join(
+    final_market_variables,
+    by = c("gvkey", "prediction_year")
+  ) %>% 
+  select(accounting_age) %>% 
+  summary()
+```
+
+```{r validating final accounting variables}
+nrow(final_accounting_variables)
+
+final_accounting_variables %>% 
+  summarize(
+    number_of_firms = n_distinct(gvkey),
+    .by = prediction_year
+  )
+
+final_accounting_variables %>% 
+  summarize(
+    number_of_rows = n(),
+    .by = c(gvkey, prediction_year)
+  ) %>% 
+  filter(number_of_rows > 1)
+
+final_accounting_variables %>% 
+  filter(
+    available_date > prediction_date
+  )
+
+final_accounting_variables %>% 
+  select(
+    gvkey,
+    prediction_year,
+    datadate,
+    available_date,
+    prediction_date
+  ) %>% 
+  head(20)
+```
+
+This process resulted in 853,356 accounting observations based on GVKEY and prediction year. No duplicate was found under the two key variables. It was also confirmed that no estimated availability date was later than its corresponding prediction date.
+
+However, some accounting information was more than one year old. Therefore, the age of accounting information was examined later during the data cleaning.
+
+## Merging and Cleaning the Data
+
+The market and accounting datasets were merged using GVKEY and prediction year. All 198,292 observations in the prediction universe were retained after merging. No duplicate record based on PERMNO and prediction year was found. The original outcome labels remained the same.
+
+```{r constructing combined dataset}
+combined_dataset <- final_market_variables %>% 
+  left_join(
+    final_accounting_variables %>% 
+      select(
+        gvkey,
+        prediction_year,
+        fyear,
+        datadate,
+        available_date,
+        accounting_age,
+        return_on_assets,
+        net_profit_margin,
+        profitable,
+        sales_growth,
+        leverage
+      ),
+    by = c("gvkey", "prediction_year")
+  ) %>% 
+  arrange(prediction_year, permno)
+```
+
+```{r validating combined dataset}
+nrow(final_market_variables)
+
+nrow(final_accounting_variables)
+
+nrow(combined_dataset)
+
+combined_dataset %>% 
+  summarize(
+    number_of_rows = n(),
+    .by = c(permno, prediction_year)
+  ) %>% 
+  filter(number_of_rows > 1)
+
+combined_dataset %>% 
+  filter(
+    available_date > prediction_date
+  )
+
+combined_dataset %>% 
+  count(
+    current_sp500_member,
+    addition,
+    deletion
+  )
+```
+
+```{r examining missing market and accounting variables}
+combined_dataset %>% 
+  select(
+    gvkey,
+    prediction_year,
+    fyear,
+    datadate,
+    available_date,
+    accounting_age,
+    mktcap,
+    mean_monthly_return,
+    monthly_volatility,
+    return_on_assets,
+    net_profit_margin,
+    profitable,
+    sales_growth,
+    leverage
+  ) %>% 
+  map_dbl(num_missing)
+
+combined_dataset %>% 
+  select(
+    mktcap,
+    mean_monthly_return,
+    monthly_volatility,
+    return_on_assets,
+    net_profit_margin,
+    profitable,
+    sales_growth,
+    leverage
+  ) %>% 
+  summary()
+```
+
+```{r examining unmatched accounting information}
+combined_dataset %>% 
+  filter(
+    is.na(gvkey)
+  ) %>% 
+  nrow()
+
+combined_dataset %>% 
+  filter(
+    !is.na(gvkey),
+    is.na(datadate)
+  ) %>% 
+  nrow()
+
+combined_dataset %>% 
+  filter(
+    !is.na(datadate)
+  ) %>% 
+  nrow()
+```
+
+```{r examining missing information by event outcome}
+combined_dataset %>% 
+  filter(current_sp500_member == 0) %>% 
+  count(
+    addition,
+    is.na(datadate)
+  )
+
+combined_dataset %>% 
+  filter(current_sp500_member == 1) %>% 
+  count(
+    deletion,
+    is.na(datadate)
+  )
+```
+
+Missing values were examined before contructing the final dataset. Out of the 198,292 observations, 3,513 observations could not be matched to a GVKEY, while another 3,060 observations had a matching GVKEY but no accounting record available. Among the accounting variables, sales growth had the highest number of missing values, with aroung 23,649 observations. 
+
+# Data Cleaning and Final Dataset Construction
+
+## Handling Missing and Infinite Values
+
+Before constructing the final dataset, observations with missing or infinite values in the market and accounting variables were removed using the is.finite function.
+
+```{r observations with valid market variables}
+valid_market_variables_dataset <- combined_dataset %>% 
+  filter(
+    is.finite(mktcap),
+    is.finite(mean_monthly_return),
+    is.finite(monthly_volatility)
+  )
+
+nrow(valid_market_variables_dataset)
+
+valid_market_variables_dataset %>% 
+  count(
+    current_sp500_member,
+    addition,
+    deletion
+  )
+```
+
+```{r observations with valid market and accounting variables}
+valid_market_and_accounting_variables_dataset <- valid_market_variables_dataset %>% 
+  filter(
+    is.finite(return_on_assets),
+    is.finite(net_profit_margin),
+    is.finite(profitable),
+    is.finite(sales_growth),
+    is.finite(leverage)
+  )
+
+nrow(valid_market_and_accounting_variables_dataset)
+
+valid_market_and_accounting_variables_dataset %>% 
+  count(
+    current_sp500_member,
+    addition,
+    deletion
+  )
+
+complete_dataset <- valid_market_and_accounting_variables_dataset
+```
+
+After removing observations with invalid market variables, 181,907 observations were left. After further removing observations with invalid accounting variables, 165,755 observations were left.
+
+Only observations with both valid market variable and accounting variable were retained so that the models with and without accounting variables could be compared using the same sample.
+
+## Handling Old Accounting Information
+
+The old accounting information may not reflect the current financial condition of a company, so the age of accounting information was measured before constructing the the final dataset.
+
+```{r examining accounting information age}
+summary(complete_dataset$accounting_age)
+
+complete_dataset %>% 
+  count(
+    current_sp500_member,
+    addition,
+    deletion,
+    datadate %m+% months(18) < prediction_date
+  )
+```
+
+```{r utilizing recent accounting information}
+recent_accounting_dataset <- complete_dataset %>% 
+  filter(
+    datadate %m+% months(18) >= prediction_date
+  )
+
+nrow(recent_accounting_dataset)
+
+recent_accounting_dataset %>% 
+  count(
+    current_sp500_member,
+    addition,
+    deletion
+  )
+
+summary(recent_accounting_dataset$accounting_age)
+```
+
+The median value of age of accounting information was 365 days. However, some accounting information was more than 12 years old. To solve this issue, observations with accounting information older than 18 months were removed. This removed 276 observations with one actual deletion event and no actual addition event. A total of 165,479 observations were left.
+
+```{r sample selection table, results='asis'}
+tibble(
+  Stage = c(
+    "Initial prediction universe",
+    "Valid market variables",
+    "Valid market and accounting variables",
+    "Recent accounting information"
+  ),
+  Observations = c(
+    nrow(combined_dataset),
+    nrow(valid_market_variables_dataset),
+    nrow(valid_market_and_accounting_variables_dataset),
+    nrow(recent_accounting_dataset)
+  )
+) %>% 
+  knitr::kable(
+    caption = "Sample Selection Process",
+    format.args = list(big.mark = ",")
+  )
+```
+
+## Training-Test Split and Trimming
+
+Before estimating the models, the distribution of continuous variables was examined using different percentiles. This helps identify extreme values that may have a large impact on model estimation.
+
+```{r examining the distribution of continuous variables}
+percentiles <- c(0, 0.01, 0.05, 0.5, 0.95, 0.99, 1)
+
+tibble(
+  percentile = percentiles * 100,
+  mean_monthly_return = quantile(
+    recent_accounting_dataset$mean_monthly_return,
+    probs = percentiles
+  ),
+  monthly_volatility = quantile(
+    recent_accounting_dataset$monthly_volatility,
+    probs = percentiles
+  ),
+  return_on_assets = quantile(
+    recent_accounting_dataset$return_on_assets,
+    probs = percentiles
+  ),
+  net_profit_margin = quantile(
+    recent_accounting_dataset$net_profit_margin,
+    probs = percentiles
+  ),
+  sales_growth = quantile(
+    recent_accounting_dataset$sales_growth,
+    probs = percentiles
+  ),
+  leverage = quantile(
+    recent_accounting_dataset$leverage,
+    probs = percentiles
+  )
+)
+```
+
+Several accounting variables showed large differences between their minimum and maximum values. In particular, net profit margin and sales growth contained extremely large or small values. Therefore, trimming was used to the accounting ratios to reduce the impact of extreme outlier values on model estimation.
+
+Before trimming, the dataset was divided into training and test datasets based on prediction year. The training dataset covers prediction year from 1989 to 2013 (25 years), and the test dataset covers prediction years from 2014 to 2023 (10 years). This allows the model to learn from earlier observations and predict membership changes in later years.
+
+Observations with values outside the 1st and 99th percentiles of return on assets, net profit margin, sales growth, and leverage were removed from the training dataset. 
+
+```{r trimming extreme accounting values}
+training_dataset <- recent_accounting_dataset %>% 
+  filter(prediction_year <= 2013)
+
+test_dataset <- recent_accounting_dataset %>% 
+  filter(prediction_year >= 2014)
+
+trimmed_training_dataset <- training_dataset %>% 
+  filter(
+    return_on_assets >=
+      quantile(training_dataset$return_on_assets, 0.01),
+    return_on_assets <=
+      quantile(training_dataset$return_on_assets, 0.99),
+    net_profit_margin >=
+      quantile(training_dataset$net_profit_margin, 0.01),
+    net_profit_margin <=
+      quantile(training_dataset$net_profit_margin, 0.99),
+    sales_growth >=
+      quantile(training_dataset$sales_growth, 0.01),
+    sales_growth <=
+      quantile(training_dataset$sales_growth, 0.99),
+    leverage >=
+      quantile(training_dataset$leverage, 0.01),
+    leverage <=
+      quantile(training_dataset$leverage, 0.99)
+  )
+
+nrow(training_dataset)
+
+nrow(trimmed_training_dataset)
+
+training_dataset %>% 
+  count(
+    current_sp500_member,
+    addition,
+    deletion
+  )
+
+trimmed_training_dataset %>% 
+  count(
+    current_sp500_member,
+    addition,
+    deletion
+  )
+```
+
+The percentile thresholds were calculated using only the training dataset. Trimming was applied only to the training dataset, but the test dataset remained unchanged. Before trimming, the training dataset contained 127,156 observations. After trimming, 119,839 observations were left and 7,317 observations were removed. Among the removed observations, there were 15 actual addition events and 18 actual deletion events.
+
+## Relative Market Capitalization Ranking
+
+The absolute market capitalization of securities changes over time, so using absolute market captialization may make it difficult to compare securities across different years. 
+
+To solve this issue, a relative market capitalization ranking was made separately for existing constituents and non-constituents in each prediction year. Securities were arranged from the smallest to the largest market capitalization. The rank of each security was then divided by the total number of securities in the same group.
+
+```{r constructing relative market capitalization ranking}
+market_capitalization_ranking <- recent_accounting_dataset %>% 
+  arrange(
+    prediction_year, 
+    current_sp500_member, 
+    mktcap, 
+    permno
+  ) %>% 
+  group_by(
+    prediction_year, 
+    current_sp500_member
+  ) %>% 
+  mutate(
+    mktcap_rank = row_number() / n()
+  ) %>% 
+  ungroup() %>% 
+  select(
+    permno,
+    prediction_year,
+    mktcap_rank
+  )
+
+summary(market_capitalization_ranking$mktcap_rank)
+```
+
+This resulted in a relative market capitalization raking ranging from a value cloase to 0 to 1. A higher value indicates a larger security relative to other securities in the same group and prediction year.
+
+The rankings were calculated using the sample before trimming the training dataset to ensure that removing extreme outlier accounting values does not affect the original market capitalization rankings.
+
+## Final Dataset Construction
+
+Finally, the relative market capitalization rankings were merged with the training and test datasets using PERMNO and prediction year.
+
+```{r constructing the final dataset}
+final_training_dataset <- trimmed_training_dataset %>% 
+  left_join(
+    market_capitalization_ranking,
+    by = c("permno", "prediction_year")
+  )
+
+final_test_dataset <- test_dataset %>% 
+  left_join(
+    market_capitalization_ranking,
+    by = c("permno", "prediction_year")
+  )
+```
+
+```{r final sample table, results='asis'}
+bind_rows(
+  final_training_dataset %>%
+    mutate(Sample = "Training"),
+  final_test_dataset %>% 
+    mutate(Sample = "Test")
+) %>% 
+  mutate(
+    Outcome = case_when(
+      current_sp500_member == 0 ~ "Addition",
+      current_sp500_member == 1 ~ "Deletion"
+    ),
+    event = case_when(
+      current_sp500_member == 0 ~ addition,
+      current_sp500_member == 1 ~ deletion   
+    )
+  ) %>% 
+  summarize(
+    Observations = n(),
+    Events = sum(event),
+    .by = c(Sample, Outcome)
+  ) %>% 
+  mutate(
+    'Event Rate (%)' = Events / Observations * 100
+  ) %>% 
+  knitr::kable(
+    digits = 2,
+    caption = "Final Training and Test Samples",
+    format.args = list(big.mark = ",")
+  )
+```
+
+The final training and test datasets countained 119,839 and 38,323 observations respectively. As shown in the table, both datasets contained a much smaller number of actual membership changes than non events. This class imbalance was strong for addition candidates. 
+
+These final datasets were used for the following descriptive analysis, model estimation, and prediction performance evaluation.
+
+```{r validating the final dataset}
+nrow(final_training_dataset)
+
+nrow(final_test_dataset)
+
+summary(final_training_dataset$mktcap_rank)
+
+summary(final_test_dataset$mktcap_rank)
+
+final_training_dataset %>% 
+  count(
+    current_sp500_member,
+    addition,
+    deletion
+  )
+
+final_test_dataset %>% 
+  count(
+    current_sp500_member,
+    addition,
+    deletion
+  )
+```
+
+# Descriptive Statistics and Visualization
+
+Descriptive statistics were examined using the final training dataset before estimating the logistic regression models.
+
+Existing S&P 500 constituents generally had higher market capitalization, lower stock volatility, and higher profitability than non-constituents.
+
+To examine the relationship between market capitalization and membership changes, securities were divided into ten groups based on their relative market capitalization rankings.
+
+Of the 466 addition events in the training dataset, 458 occurred in the largest market capitalization decile. No additions occurred in the bottom eight deciles. Further examination of the largest 10% showed that the addition rate generally increased with market capitalization.
+
+For deletion candidates, the smallest market capitalization decile had the highest deletion rate of 17.04%. These findings suggest that larger non-constituents are more likely to be added, while smaller existing constituents are more likely to be deleted.
+
+Accounting characteristics were also compared between securities that experienced membership changes and those that did not. Added securities generally had higher profitability and sales growth than non-added securities. Deleted securities generally had lower profitability and higher leverage than non-deleted securities.
+
+These findings suggest that both market and accounting variables may provide useful information for predicting S&P 500 membership changes.
+
+## Descriptive Statistics of Predictor Variables
+
+```{r descriptive statistics of predictor variables, results='asis'}
+descriptive_statistics <- final_training_dataset %>%
+  mutate(mktcap = mktcap / 1000) %>%
+  select(
+    current_sp500_member,
+    `Market Cap ($m)` = mktcap,
+    `Market Cap Rank` = mktcap_rank,
+    `Monthly Return` = mean_monthly_return,
+    `Monthly Volatility` = monthly_volatility,
+    `ROA` = return_on_assets,
+    `Net Profit Margin` = net_profit_margin,
+    `Profitable` = profitable,
+    `Sales Growth` = sales_growth,
+    `Leverage` = leverage
+  ) %>%
+  pivot_longer(
+    -current_sp500_member,
+    names_to = "Variable",
+    values_to = "Value"
+  ) %>%
+  summarize(
+    Min = min(Value),
+    Q1 = quantile(Value, 0.25),
+    Median = median(Value),
+    Mean = mean(Value),
+    Q3 = quantile(Value, 0.75),
+    Max = max(Value),
+    .by = c(current_sp500_member, Variable)
+  )
+
+descriptive_statistics %>%
+  filter(current_sp500_member == 0) %>%
+  select(-current_sp500_member) %>%
+  knitr::kable(
+    digits = 3,
+    caption = "Descriptive Statistics of Non-Constituents"
+  )
+
+descriptive_statistics %>%
+  filter(current_sp500_member == 1) %>%
+  select(-current_sp500_member) %>%
+  knitr::kable(
+    digits = 3,
+    caption = "Descriptive Statistics of Existing Constituents"
+  )
+```
+
+## Market Capitalization and Membership Changes
+
+```{r constructing market capitalization decile}
+market_capitalization_decile <- final_training_dataset %>% 
+  mutate(
+    mktcap_decile = cut(
+      mktcap_rank,
+      breaks = seq(0, 1, by = 0.1),
+      labels = 1:10,
+      include.lowest = TRUE
+    )
+  )
+
+market_capitalization_decile %>% 
+  count(
+    current_sp500_member,
+    mktcap_decile
+  )
+```
+
+```{r market capitalization and addition rate}
+addition_rate <- market_capitalization_decile %>% 
+  filter(current_sp500_member == 0) %>% 
+  summarize(
+    number_of_observations = n(),
+    number_of_additions = sum(addition),
+    addition_rate = mean(addition) * 100,
+    .by = mktcap_decile
+  ) %>% 
+  arrange(mktcap_decile)
+
+addition_rate
+```
+
+```{r visualizing addition rate}
+addition_rate %>% 
+  ggplot(
+    aes(
+      x = mktcap_decile,
+      y = addition_rate
+    )
+  ) +
+  geom_col(fill = "blue") +
+  labs(
+    title = "Addition Rate by Market Capitalization Decile",
+    x = "Market Capitalization Decile",
+    y = "Addition Rate (%)",
+    caption = "Source: CRSP via WRDS"
+  ) +
+  theme_minimal()
+```
+
+```{r examining the largest 10 percent of addition rate}
+addition_rate_top <- market_capitalization_decile %>% 
+  filter(
+    current_sp500_member == 0,
+    mktcap_decile == 10
+  ) %>% 
+  mutate(
+    mktcap_percentile = cut(
+      mktcap_rank,
+      breaks = seq(0.9, 1, by = 0.01),
+      labels = 91:100
+    )
+  ) %>% 
+  summarize(
+    number_of_observations = n(),
+    number_of_additions = sum(addition),
+    addition_rate = mean(addition) * 100,
+    .by = mktcap_percentile
+  ) %>% 
+  arrange(mktcap_percentile)
+
+addition_rate_top
+```
+
+```{r visualizing the largest 10 percent of addition rate}
+addition_rate_top %>% 
+  ggplot(
+    aes(
+      x = mktcap_percentile,
+      y = addition_rate
+    )
+  ) +
+  geom_col(fill = "blue") +
+  labs(
+    title = "Addition Rate by Market Capitalization for Top 10%",
+    x = "Market Capitalization Percentile",
+    y = "Addition Rate (%)",
+    caption = "Source: CRSP via WRDS"
+  ) +
+  theme_minimal()
+```
+
+```{r market capitalization and deletion rate}
+deletion_rate <- market_capitalization_decile %>% 
+  filter(current_sp500_member == 1) %>% 
+  summarize(
+    number_of_observations = n(),
+    number_of_deletions = sum(deletion),
+    deletion_rate = mean(deletion) * 100,
+    .by = mktcap_decile
+  ) %>% 
+  arrange(mktcap_decile)
+
+deletion_rate
+```
+
+```{r visualizaing deletion rate}
+deletion_rate %>% 
+  ggplot(
+    aes(
+      x = mktcap_decile,
+      y = deletion_rate
+    )
+  ) +
+  geom_col(fill = "blue") +
+  labs(
+    title = "Deletion Rate by Market Capitalization Decile",
+    x = "Market Capitalization Decile",
+    y = "Deletion Rate (%)",
+    caption = "Source: CRSP via WRDS"
+  ) +
+  theme_minimal()
+```
+
+## Accounting Characteristics and Membership Changes
+
+```{r accounting characteristics of addition candidates, results='asis'}
+accounting_characteristics_addition <- final_training_dataset %>% 
+  filter(current_sp500_member == 0) %>% 
+  summarize(
+    number_of_observations = n(),
+    median_return_on_assets = median(return_on_assets) * 100,
+    median_net_profit_margin = median(net_profit_margin) * 100,
+    median_sales_growth = median(sales_growth) * 100,
+    median_leverage = median(leverage) * 100,
+    percentage_profitable = mean(profitable) * 100,
+    .by = addition
+  ) %>% 
+  arrange(addition)
+
+accounting_characteristics_addition %>% 
+  knitr::kable(
+    digits = 2,
+    col.names = c(
+      "Added", "N", "ROA (%)", "NPM (%)", "Growth (%)", "Leverage (%)", "Profitable (%)"
+    ),
+    caption = "Accounting Characteristics of Addition Candidates"
+  )
+```
+
+```{r accounting characteristics of deletion candidates, results='asis'}
+accounting_characteristics_deletion <- final_training_dataset %>% 
+  filter(current_sp500_member == 1) %>% 
+  summarize(
+    number_of_observations = n(),
+    median_return_on_assets = median(return_on_assets) * 100,
+    median_net_profit_margin = median(net_profit_margin) * 100,
+    median_sales_growth = median(sales_growth) * 100,
+    median_leverage = median(leverage) * 100,
+    percentage_profitable = mean(profitable) * 100,
+    .by = deletion
+  ) %>% 
+  arrange(deletion)
+
+accounting_characteristics_deletion %>% 
+  knitr::kable(
+    digits = 2,
+    col.names = c(
+      "Deleted", "N", "ROA (%)", "NPM (%)", "Growth (%)", "Leverage (%)", "Profitable (%)"
+    ),
+    caption = "Accounting Characteristics of Deletion Candidates"
+  )
+```
+
+# Research Methodology
+
+```{r preparing training and test dataset}
+addition_training_dataset <- final_training_dataset %>% 
+  filter(current_sp500_member == 0)
+
+addition_test_dataset <- final_test_dataset %>% 
+  filter(current_sp500_member == 0)
+
+deletion_training_dataset <- final_training_dataset %>% 
+  filter(current_sp500_member == 1)
+
+deletion_test_dataset <- final_test_dataset %>% 
+  filter(current_sp500_member == 1)
+```
+
+Separate logistic regression models were developed for addition and deletion predictions.
+
+Model 1 uses three market variables: relative market capitalization ranking, mean monthly return, and monthly volatility. Model 2 includes these three market variables and five additional accounting variables: ROA, net profit margin, profitability status, sales growth, and leverage.
+
+Both models were estimated using the same training dataset for each prediction task. This allows us to examine whether accounting variables improve prediction performance beyond market variables.
+
+The regression results show positive coefficients for market capitalization ranking in both addition models and negative coefficients in both deletion models. Mean monthly return also had positive coefficients for additions and negative coefficients for deletions.
+
+Several accounting variables showed relationships with membership changes. However, these relationships do not necessarily mean that accounting variables improve prediction performance on future data.
+
+Finally, the estimated models were applied to the test datasets to calculate the predicted probability of addition or deletion for each security.
+
+## Addition Models
+
+### Model 1: Market Variables
+
+```{r addition model 1, results='asis'}
+addition_model_1 <- glm(
+  addition ~ 
+    mktcap_rank +
+    mean_monthly_return +
+    monthly_volatility,
+  data = addition_training_dataset,
+  family = binomial()
+)
+
+tidy(addition_model_1) %>% 
+  knitr::kable(digits = 4)
+```
+
+### Model 2: Market Variables and Accounting Variables
+
+```{r addition model 2, results='asis'}
+addition_model_2 <- glm(
+  addition ~ 
+    mktcap_rank +
+    mean_monthly_return +
+    monthly_volatility +
+    return_on_assets +
+    net_profit_margin +
+    profitable +
+    sales_growth +
+    leverage,
+  data = addition_training_dataset,
+  family = binomial()
+)
+
+tidy(addition_model_2) %>% 
+  knitr::kable(digits = 4)
+```
+
+## Deletion Models
+
+### Model 1: Market Variables
+
+```{r deletion model 1, results='asis'}
+deletion_model_1 <- glm(
+  deletion ~ 
+    mktcap_rank +
+    mean_monthly_return +
+    monthly_volatility,
+  data = deletion_training_dataset,
+  family = binomial()
+)
+
+tidy(deletion_model_1) %>% 
+  knitr::kable(digits = 4)
+```
+
+### Model 2: Market Variables and Accounting Variables
+
+```{r deletion model 2, results='asis'}
+deletion_model_2 <- glm(
+  deletion ~ 
+    mktcap_rank +
+    mean_monthly_return +
+    monthly_volatility +
+    return_on_assets +
+    net_profit_margin +
+    profitable +
+    sales_growth +
+    leverage,
+  data = deletion_training_dataset,
+  family = binomial()
+)
+
+tidy(deletion_model_2) %>% 
+  knitr::kable(digits = 4)
+```
+
+```{r predicting addition probabilities}
+addition_prediction <- addition_test_dataset %>% 
+  mutate(
+    probability_model_1 = predict(
+      addition_model_1,
+      newdata = addition_test_dataset,
+      type = "response"
+    ),
+    probability_model_2 = predict(
+      addition_model_2,
+      newdata = addition_test_dataset,
+      type = "response"
+    )
+  )
+```
+
+```{r predicting deletion probabilities}
+deletion_prediction <- deletion_test_dataset %>% 
+  mutate(
+    probability_model_1 = predict(
+      deletion_model_1,
+      newdata = deletion_test_dataset,
+      type = "response"
+    ),
+    probability_model_2 = predict(
+      deletion_model_2,
+      newdata = deletion_test_dataset,
+      type = "response"
+    )
+  )
+```
+
+```{r validating predicted probabilities}
+addition_prediction %>% 
+  select(
+    probability_model_1,
+    probability_model_2
+  ) %>% 
+  summary()
+
+deletion_prediction %>% 
+  select(
+    probability_model_1,
+    probability_model_2
+  ) %>% 
+  summary()
+```
+
+# Model Evaluation and Discussion
+
+The prediction performance of the logistic regression models was compared with a simple benchmark based on market capitalization.
+
+For addition prediction, the benchmark selects the 25 largest non-constituents each year. For deletion prediction, the benchmark selects the 25 smallest existing constituents. Model 1 and Model 2 select the 25 securities with the highest predicted probabilities for each outcome.
+
+The number of 25 candidates was selected because approximately 24 additions and deletions occurred each year on average during the study period.
+
+Two measures were used to evaluate prediction performance: Precision and Area Under the ROC Curve (AUC). Precision measures the percentage of selected candidates that actually experienced membership changes. AUC measures how well each method distinguishes actual membership changes from non-events across the test dataset.
+
+For additions, Model 1 achieved the highest precision of 8.4%, compared with 7.2% for the benchmark and 5.6% for Model 2. However, all three methods achieved similar AUC values of approximately 0.97.
+
+For deletions, the benchmark achieved the highest precision of 36.4%, followed by Model 1 at 34.0% and Model 2 at 24.4%. The benchmark also achieved the highest AUC.
+
+Overall, adding accounting variables did not consistently improve prediction performance. The simple market capitalization benchmark was highly competitive despite using only one variable.
+
+```{r selecting addition candidates for benchmark}
+addition_benchmark <- addition_prediction %>% 
+  arrange(permno) %>% 
+  group_by(prediction_year) %>% 
+  slice_max(
+    order_by = mktcap,
+    n = 25,
+    with_ties = FALSE
+  ) %>% 
+  ungroup()
+
+candidates_for_addition_model_1 <- addition_prediction %>% 
+  arrange(permno) %>% 
+  group_by(prediction_year) %>% 
+  slice_max(
+    order_by = probability_model_1,
+    n = 25,
+    with_ties = FALSE
+  ) %>% 
+  ungroup() 
+
+candidates_for_addition_model_2 <- addition_prediction %>% 
+  arrange(permno) %>% 
+  group_by(prediction_year) %>% 
+  slice_max(
+    order_by = probability_model_2,
+    n = 25,
+    with_ties = FALSE
+  ) %>% 
+  ungroup() 
+```
+
+```{r calculating precision for additions}
+addition_precision <- bind_rows(
+  addition_benchmark %>% 
+    mutate(model = "Benchmark"),
+  candidates_for_addition_model_1 %>% 
+    mutate(model = "Model 1"),
+  candidates_for_addition_model_2 %>% 
+    mutate(model = "Model 2")
+) %>% 
+  summarize(
+    number_of_predictions = n(),
+    correct_predictions = sum(addition),
+    precision = correct_predictions / number_of_predictions * 100,
+    .by = model
+  )
+
+addition_precision
+```
+
+```{r selecting deletion candidates for benchmark}
+deletion_benchmark <- deletion_prediction %>% 
+  arrange(permno) %>% 
+  group_by(prediction_year) %>% 
+  slice_min(
+    order_by = mktcap,
+    n = 25,
+    with_ties = FALSE
+  ) %>% 
+  ungroup()
+
+candidates_for_deletion_model_1 <- deletion_prediction %>% 
+  arrange(permno) %>% 
+  group_by(prediction_year) %>% 
+  slice_max(
+    order_by = probability_model_1,
+    n = 25,
+    with_ties = FALSE
+  ) %>% 
+  ungroup() 
+
+candidates_for_deletion_model_2 <- deletion_prediction %>% 
+  arrange(permno) %>% 
+  group_by(prediction_year) %>% 
+  slice_max(
+    order_by = probability_model_2,
+    n = 25,
+    with_ties = FALSE
+  ) %>% 
+  ungroup() 
+```
+
+```{r calculating precision for deletions}
+deletion_precision <- bind_rows(
+  deletion_benchmark %>% 
+    mutate(model = "Benchmark"),
+  candidates_for_deletion_model_1 %>% 
+    mutate(model = "Model 1"),
+  candidates_for_deletion_model_2 %>% 
+    mutate(model = "Model 2")
+) %>% 
+  summarize(
+    number_of_predictions = n(),
+    correct_predictions = sum(deletion),
+    precision = correct_predictions / number_of_predictions * 100,
+    .by = model
+  )
+
+deletion_precision
+```
+
+```{r calculating AUC for additions}
+addition_auc <- addition_prediction %>% 
+  select(
+    addition,
+    mktcap_rank,
+    probability_model_1,
+    probability_model_2
+  ) %>% 
+  pivot_longer(
+    -addition,
+    names_to = "model",
+    values_to = "score"
+  ) %>% 
+  group_by(model) %>% 
+  summarize(AUC = as.numeric(
+    auc(
+      roc(addition, 
+          score, 
+          direction = "<", 
+          quiet = TRUE)
+      )
+    )
+  )
+
+addition_auc
+```
+
+```{r calculating AUC for deletions}
+deletion_auc <- deletion_prediction %>% 
+  mutate(
+    benchmark = 1 - mktcap_rank
+  ) %>% 
+  select(
+    deletion,
+    benchmark,
+    probability_model_1,
+    probability_model_2
+  ) %>% 
+  pivot_longer(
+    -deletion,
+    names_to = "model",
+    values_to = "score"
+  ) %>% 
+  group_by(model) %>% 
+  summarize(AUC = as.numeric(
+    auc(
+      roc(deletion, 
+          score, 
+          direction = "<", 
+          quiet = TRUE)
+      )
+    )
+  )
+
+deletion_auc
+```
+
+## Prediction Performance
+
+```{r summary table}
+precision_comparison <- bind_rows(
+  addition_precision %>% 
+    mutate(outcome = "Addition"),
+  deletion_precision %>% 
+    mutate(outcome = "Deletion")
+)
+
+precision_comparison
+
+addition_auc_clean <- addition_auc %>% 
+  mutate(
+    model = case_when(
+      model == "mktcap_rank" ~ "Benchmark",
+      model == "probability_model_1" ~ "Model 1",
+      model == "probability_model_2" ~ "Model 2"
+    ),
+    outcome = "Addition"
+  )
+
+deletion_auc_clean <- deletion_auc %>% 
+  mutate(
+    model = case_when(
+      model == "benchmark" ~ "Benchmark",
+      model == "probability_model_1" ~ "Model 1",
+      model == "probability_model_2" ~ "Model 2"
+    ),
+    outcome = "Deletion"
+  )
+
+auc_comparison <- bind_rows(
+  addition_auc_clean,
+  deletion_auc_clean
+)
+
+auc_comparison
+
+final_model_result <- precision_comparison %>% 
+  left_join(
+    auc_comparison,
+    by = c("model", "outcome")
+  ) %>% 
+  select(
+    outcome,
+    model,
+    number_of_predictions,
+    correct_predictions,
+    precision,
+    AUC
+  )
+```
+
+```{r final results table, results='asis'}
+final_model_result %>% 
+  knitr::kable(
+    digits = 4,
+    col.names = c(
+      "Outcome", "Method", "Predictions", "Correct", "Precision (%)", "AUC"
+    ),
+    caption = "Final Model Evaluation Results"
+  )
+```
+
+```{r precision comparison across prediction methods}
+precision_comparison %>% 
+  ggplot(
+    aes(
+      x = model,
+      y = precision,
+      fill = outcome
+    )
+  ) +
+  geom_col(
+    position = "dodge"
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Addition" = "green",
+      "Deletion" = "orange"
+    )
+  ) +
+  labs(
+    title = "Precision Comparison across Prediction Methods",
+    x = "Method",
+    y = "Precision (%)",
+    fill = "Outcome",
+    caption = "Source: CRSP and Compustat via WRDS"
+  ) +
+  theme_minimal()
+```
+
+```{r auc comparison across prediction methods}
+auc_comparison %>% 
+  ggplot(
+    aes(
+      x = model,
+      y = AUC,
+      fill = outcome
+    )
+  ) +
+  geom_col(
+    position = "dodge"
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Addition" = "green",
+      "Deletion" = "orange"
+    )
+  ) +
+  scale_y_continuous(
+    limits = c(0, 1),
+    breaks = seq(0, 1, by = 0.2)
+  ) +
+  labs(
+    title = "AUC Comparison across Prediction Methods",
+    x = "Method",
+    y = "AUC",
+    fill = "Outcome",
+    caption = "Source: CRSP and Compustat via WRDS"
+  ) +
+  theme_minimal()
+```
+
+## Hypothesis Evaluation
+
+Hypothesis 1 and Hypothesis 2 are supported by the descriptive statistics and logistic regression results. Larger non-constituents were more likely to be added, while smaller existing constituents were more likely to be deleted.
+
+However, Hypothesis 3 is not supported by the out-of-sample prediction results. Although several accounting variables showed relationships with membership changes, including these variables did not consistently improve prediction performance.
+
+## Limitations
+
+This study has several limitations.
+
+First, the yearly prediction framework excludes securities that were not available at the previous year end. Observations with missing market or accounting information were also removed.
+
+Second, a four month reporting lag was assumed because actual financial reporting dates were not used. Therefore, look-ahead bias may not have been completely removed. The security screening criteria and initial examination of extreme values also used information from the full study period.
+
+Third, S&P 500 membership changes may occur for reasons other than market and accounting characteristics, such as mergers and acquisitions. These reasons were not examined separately in this study.
+
+Finally, both addition models produced warnings because some fitted probabilities were numerically close to zero or one. Although both models converged, their coefficient estimates should be interpreted with caution.
+
+# Conclusion
+
+This study examined whether market and accounting characteristics could be used to predict S&P 500 membership changes from 1990 to 2024.
+
+The results show that relative market capitalization is an important predictor of both additions and deletions. Larger non-constituents were more likely to be added, while smaller existing constituents were more likely to be deleted.
+
+Although accounting characteristics differed between securities that experienced membership changes and those that did not, including accounting variables did not consistently improve out-of-sample prediction performance.
+
+Overall, the results highlight the importance of market capitalization and show that a simple prediction method can perform as well as or better than more complex models. Future research could examine shorter prediction periods, additional predictor variables, and different reasons for membership changes.
