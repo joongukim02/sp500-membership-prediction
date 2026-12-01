@@ -1,0 +1,173 @@
+---
+title: "Predicting S&P 500 Index Membership Changes Using Machine Learning"
+author:
+  - name: Kim Joon Gu
+    affil: ""
+affiliation:
+  - num: ""
+    address: The University of Hong Kong
+column_numbers: 3
+body_textsize: "1cm"
+titlebox_height: 10%
+output:
+  posterdown::posterdown_html:
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+```
+
+# Introduction
+Predicting S&P 500 membership changes is important for investors because index membership changes can affect the demand for stocks.
+
+## Research Questions
+1. Can firm characteristics predict future additions to and deletions from the S&P 500?
+2. Do accounting variables improve prediction performance beyond market variables?
+
+## Hypotheses
+- H1: Larger non-constituents are more likely to be added.
+- H2: Smaller existing constituents are more likely to be deleted.
+- H3: Accounting variables improve prediction performance beyond market variables.
+
+# Data and Methodology
+
+- Data: CRSP and Compustat via WRDS
+- Outcome years: 1990-2024
+- Historical events: 839 additions and 836 deletions
+- Training sample: 119,839 observations
+- Test sample: 38,323 observations
+
+Separate logistic regression models were developed for addition and deletion predictions.
+
+- **Benchmark:** Market capitalization only.
+- **Model 1:** Market capitalization ranking, mean monthly return, and monthly volatility.
+- **Model 2:** Market variables and five accounting variables.
+
+## Sample Construction
+
+```{r sample-table}
+sample_table <- tibble(
+  Stage = c(
+    "Initial prediction universe",
+    "Valid market variables",
+    "Valid market and accounting variables",
+    "Recent accounting information"
+  ),
+  Observations = c(198292, 181907, 165755, 165479)
+)
+
+knitr::kable(sample_table, format = "html")
+```
+
+The training dataset covers prediction years from 1989 to 2013, while the test dataset covers 2014 to 2023.
+
+A four-month reporting lag was assumed to reduce look-ahead bias. Trimming was applied only to the training dataset.
+
+<div style="break-before: column;"></div>
+
+# Descriptive Statistics
+
+Of the 466 addition events in the training dataset, 458 occurred in the largest market capitalization decile.
+
+```{r addition, out.width='100%', fig.align='center', fig.height=3}
+poster_addition <- tibble(
+  Decile = 1:10,
+  Rate = c(rep(0, 8), 8/11025*100, 458/11049*100)
+)
+
+poster_addition %>%
+  ggplot(aes(x = factor(Decile), y = Rate)) +
+  geom_col(fill = "blue") +
+  labs(
+    title = "Addition Rate by Market Capitalization",
+    x = "Market Capitalization Decile",
+    y = "Addition Rate (%)"
+  ) +
+  theme_minimal()
+```
+
+The smallest market capitalization decile of existing constituents had the highest deletion rate of 17.04%.
+
+```{r deletion, out.width='100%', fig.align='center', fig.height=3}
+poster_deletion <- tibble(
+  Group = c("Smallest Decile", "Other Deciles"),
+  Rate = c(205/1203*100, 365/10925*100)
+)
+
+poster_deletion %>%
+  ggplot(aes(x = Group, y = Rate)) +
+  geom_col(fill = "blue") +
+  labs(
+    title = "Deletion Rate by Market Capitalization",
+    x = NULL,
+    y = "Deletion Rate (%)"
+  ) +
+  theme_minimal()
+```
+
+## Accounting Characteristics
+
+```{r accounting-table}
+accounting_table <- tibble(
+  Variable = c("ROA (%)", "NPM (%)", "Sales Growth (%)",
+               "Leverage (%)", "Profitable (%)"),
+  Added = c(5.32, 9.37, 19.79, 20.14, 93.35),
+  Not_Added = c(1.85, 3.49, 10.02, 16.56, 69.14),
+  Deleted = c(2.78, 5.33, 6.18, 25.03, 79.12),
+  Not_Deleted = c(4.87, 6.90, 7.07, 23.52, 89.98)
+)
+
+knitr::kable(accounting_table, format = "html", digits = 2)
+```
+
+Added securities generally had higher profitability and sales growth. Deleted securities generally had lower profitability and higher leverage.
+
+<div style="break-before: column;"></div>
+
+# Model Evaluation
+
+Each prediction method selects 25 candidates per year for each outcome. Prediction performance is evaluated using Precision and AUC.
+
+```{r evaluation, out.width='100%', fig.align='center', fig.height=3}
+poster_results <- tibble(
+  Method = rep(c("Benchmark", "Model 1", "Model 2"), 2),
+  Outcome = rep(c("Addition", "Deletion"), each = 3),
+  Precision = c(7.2, 8.4, 5.6, 36.4, 34.0, 24.4),
+  AUC = c(0.9700, 0.9711, 0.9711, 0.7953, 0.7924, 0.7668)
+)
+
+poster_results %>%
+  ggplot(aes(x = Method, y = Precision, fill = Outcome)) +
+  geom_col(position = "dodge") +
+  labs(
+    title = "Precision Comparison",
+    x = NULL,
+    y = "Precision (%)"
+  ) +
+  theme_minimal()
+```
+
+```{r results-table}
+knitr::kable(poster_results, format = "html", digits = 4)
+```
+
+# Conclusion
+
+H1 and H2 are supported, while H3 is not supported.
+
+Market capitalization is an important predictor of membership changes. Accounting variables did not consistently improve out-of-sample prediction performance.
+
+A simple market capitalization-based prediction method can remain highly competitive.
+
+# Limitations
+
+- Annual prediction framework
+- Assumed four-month reporting lag
+- Exclusion of incomplete observations
+- Different reasons for membership changes not examined separately
+
+# References
+
+Data: CRSP and Compustat via WRDS.
